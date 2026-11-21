@@ -12,7 +12,7 @@ export function buildMagicArenaControllerModel(context: ControllerGameRenderCont
   const { state, onInput } = context;
   const playerId = state.player?.id ?? "";
   const gameState = (state.game?.state ?? {}) as MagicArenaControllerState;
-  const en = state.room?.language === "en";
+  const en = state.room?.language !== "de";
   const ownPlayer = gameState.ownPlayer;
   const plannedCount = gameState.plannedActionsByPlayer?.[playerId]?.length ?? 0;
   const requiredSlots = ownPlayer?.requiredSlots ?? 0;

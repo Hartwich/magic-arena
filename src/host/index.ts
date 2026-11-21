@@ -316,7 +316,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
     };
     window.addEventListener("keydown", this.debugKeyHandler);
     this.unsubscribe = client.subscribe((appState) => {
-      this.english = appState.room?.language === "en";
+      this.english = appState.room?.language !== "de";
       this.updateCameraModeBadge();
       // Intro and result screens belong to this game, not the platform.
       if (renderRoundScreens(this, appState)) {
