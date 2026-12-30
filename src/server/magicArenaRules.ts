@@ -78,6 +78,7 @@ import {
 import {
   assignMagicArenaSpecialFields,
   createMagicArenaBoard,
+  createRng,
   getSpawnCandidates,
   getSpawnSideIndexes,
   makeSpawnFieldSafe,
@@ -214,12 +215,9 @@ function appendActiveResult(state: MagicArenaRuntimeState, message: string): voi
 
 function rollUnit(state: MagicArenaRuntimeState, label: string): number {
   state.rngCounter += 1;
-  const roll = seededShuffle(
-    Array.from({ length: 10_000 }, (_, index) => index),
+  return createRng(
     `${state.rngSeed}:roll:${label}:${state.roundIndex}:${state.currentSlot ?? "planning"}:${state.rngCounter}`
-  )[0] ?? 0;
-
-  return roll / 10_000;
+  )();
 }
 
 function getPlayer(state: MagicArenaRuntimeState, playerId: string): MagicArenaRuntimePlayer | undefined {

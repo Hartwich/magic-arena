@@ -28,6 +28,11 @@ const maxFieldHp = 6;
 const actionEffectMs = 1500;
 const actionTextLeadMs = 320;
 const playerFallbackColors = ["#38bdf8", "#fb7185", "#34d399", "#facc15"];
+const PERSISTENT_EFFECT_MODES = new Set<MagicArenaEffect["mode"]>(["pulse", "bob", "rune", "hopPath", "digHop"]);
+
+function readPerformanceMode(): boolean {
+  return typeof document !== "undefined" && document.documentElement.getAttribute("data-opl-performance-mode") === "1";
+}
 
 type MagicArenaActionTimingProfile = {
   textLeadMs: number;
@@ -285,6 +290,22 @@ export class MagicArenaHostScene extends Phaser.Scene {
   private lastShadowUpdateAt = 0;
   private fieldVisuals = new Map<string, { key: string; root: THREE.Group; height: number }>();
   private figureDecorations = new Map<string, { key: string; root: THREE.Group }>();
+  private performanceMode = readPerformanceMode();
+  private perfModeHandler?: (event: Event) => void;
+  private keyLight?: THREE.DirectionalLight;
+  private resizeObserver?: ResizeObserver;
+  private trackedEffectObjects: THREE.Object3D[] = [];
+  private overlayVisualKey: string | null = null;
+  private lastRenderAt = 0;
+  private readonly scratchCamActor = new THREE.Vector3();
+  private readonly scratchCamTarget = new THREE.Vector3();
+  private readonly scratchCamForward = new THREE.Vector3();
+  private readonly scratchCamRight = new THREE.Vector3();
+  private readonly scratchCamPos = new THREE.Vector3();
+  private readonly scratchCamLook = new THREE.Vector3();
+  private readonly scratchCamCenter = new THREE.Vector3();
+  private readonly scratchCamPose = { position: this.scratchCamPos, look: this.scratchCamLook };
+  private readonly scratchEffectDir = new THREE.Vector3();
 
   constructor() {
     super(magicArenaManifest.hostView);
@@ -292,10 +313,21 @@ export class MagicArenaHostScene extends Phaser.Scene {
 
   create(): void {
     const client = this.registry.get("hostClient") as HostClientLike;
+    this.performanceMode = readPerformanceMode();
 
     this.cameras.main.setBackgroundColor(tokens().color.background);
     this.createSurface();
     this.createScene();
+    this.updateRendererSize();
+    this.perfModeHandler = (event: Event) => {
+      const enabled = Boolean((event as CustomEvent<{ enabled?: boolean }>).detail?.enabled);
+      if (enabled === this.performanceMode) {
+        return;
+      }
+      this.performanceMode = enabled;
+      this.applyPerformanceMode();
+    };
+    window.addEventListener("opl:performance-mode-change", this.perfModeHandler);
     this.debugKeyHandler = (event: KeyboardEvent) => {
       if (event.repeat) {
         return;
@@ -349,13 +381,17 @@ export class MagicArenaHostScene extends Phaser.Scene {
       zIndex: "1"
     } satisfies Partial<CSSStyleDeclaration>);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !this.performanceMode,
+      alpha: false,
+      powerPreference: "high-performance"
+    });
+    renderer.setPixelRatio(this.performanceMode ? 0.75 : Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setClearColor(arenaPalette.night, 1);
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = !this.performanceMode;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = true;
+    renderer.shadowMap.needsUpdate = !this.performanceMode;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
     renderer.domElement.setAttribute("aria-label", this.english ? "Magic Arena – 3D fantasy arena" : "Magic Arena – 3D-Fantasy-Arena");
@@ -412,6 +448,8 @@ export class MagicArenaHostScene extends Phaser.Scene {
     this.root = root;
     this.overlay = overlay;
     this.threeRenderer = renderer;
+    this.resizeObserver = new ResizeObserver(() => this.updateRendererSize());
+    this.resizeObserver.observe(root);
   }
 
   private createScene(): void {
@@ -426,15 +464,16 @@ export class MagicArenaHostScene extends Phaser.Scene {
     scene.add(new THREE.HemisphereLight("#a5bcb5", "#302319", 1.3));
     const key = new THREE.DirectionalLight("#ffdbab", 3.1);
     key.position.set(-3, 9, 4);
-    key.castShadow = true;
+    key.castShadow = !this.performanceMode;
     key.shadow.mapSize.set(1024, 1024);
     Object.assign(key.shadow.camera, { left: -7, right: 7, top: 7, bottom: -7 });
     key.shadow.normalBias = 0.025;
     scene.add(key);
+    this.keyLight = key;
     const rim = new THREE.DirectionalLight("#9cbcc5", 1.6);
     rim.position.set(5, 5, -6);
     scene.add(rim);
-    this.ocean = createOcean();
+    this.ocean = createOcean(this.performanceMode);
     scene.add(this.ocean);
 
     const boardGroup = new THREE.Group();
@@ -445,21 +484,55 @@ export class MagicArenaHostScene extends Phaser.Scene {
     this.boardGroup = boardGroup;
   }
 
+  private applyPerformanceMode(): void {
+    if (this.threeRenderer) {
+      this.threeRenderer.setPixelRatio(this.performanceMode ? 0.75 : Math.min(window.devicePixelRatio || 1, 1.5));
+      this.threeRenderer.shadowMap.enabled = !this.performanceMode;
+      if (!this.performanceMode) {
+        this.threeRenderer.shadowMap.needsUpdate = true;
+      }
+    }
+    if (this.keyLight) {
+      this.keyLight.castShadow = !this.performanceMode;
+    }
+    if (this.scene3d && this.ocean) {
+      this.scene3d.remove(this.ocean);
+      disposeObject(this.ocean);
+      this.ocean = createOcean(this.performanceMode);
+      this.scene3d.add(this.ocean);
+    }
+    this.overlayVisualKey = null;
+    this.updateOverlay();
+  }
+
+  private isActionAnimating(now: number): boolean {
+    const active = this.latestState?.activeAction;
+    if (!active || active.kind === "round_end") {
+      return false;
+    }
+    const timing = this.getActionTimingProfile(active);
+    return now <= this.activeActionEffectStartAt + timing.defaultDurationMs + 250;
+  }
+
   private startLoop(): void {
-    const render = () => {
+    const render = (now: number) => {
       this.animationId = window.requestAnimationFrame(render);
+      if (this.performanceMode && !this.isActionAnimating(now) && now - this.lastRenderAt < 33) {
+        return;
+      }
+      this.lastRenderAt = now;
       this.renderThree();
     };
 
-    render();
+    this.animationId = window.requestAnimationFrame(render);
   }
 
-  private ensureRendererSize(): { width: number; height: number } {
+  private updateRendererSize(): void {
     const root = this.root;
     const renderer = this.threeRenderer;
 
     if (!root || !renderer) {
-      return { width: 0, height: 0 };
+      return;
     }
 
     const width = Math.max(1, root.clientWidth);
@@ -474,8 +547,6 @@ export class MagicArenaHostScene extends Phaser.Scene {
         this.camera.updateProjectionMatrix();
       }
     }
-
-    return { width, height };
   }
 
   private getDefaultCameraPose(_width: number): { position: THREE.Vector3; look: THREE.Vector3 } {
@@ -484,6 +555,14 @@ export class MagicArenaHostScene extends Phaser.Scene {
     const key = `${radius}:${aspect}`;
     if (this.overviewPose?.key !== key) this.overviewPose = { key, ...fitIslandOverview(radius, aspect) };
     return this.overviewPose;
+  }
+
+  private axialToWorldInto(coord: MagicArenaCoord, out: THREE.Vector3): THREE.Vector3 {
+    return out.set(
+      hexSize * Math.sqrt(3) * (coord.q + coord.r / 2),
+      0,
+      hexSize * 1.5 * coord.r
+    );
   }
 
   private getMovingCameraPose(width: number): { position: THREE.Vector3; look: THREE.Vector3 } | null {
@@ -497,35 +576,34 @@ export class MagicArenaHostScene extends Phaser.Scene {
     const compact = width > 0 && width < 900;
     const shoulderHeight = 0.62;
     const pathEnd = active.path && active.path.length > 0
-      ? axialToWorld(active.path[active.path.length - 1] as MagicArenaCoord)
+      ? this.axialToWorldInto(active.path[active.path.length - 1] as MagicArenaCoord, this.scratchCamTarget)
       : null;
     const actorCoord = active.originCoord ?? this.getActorCoord(active);
-    const actor = actorCoord ? axialToWorld(actorCoord) : null;
+    const actor = actorCoord ? this.axialToWorldInto(actorCoord, this.scratchCamActor) : null;
     const target = active.targetCoord
-      ? axialToWorld(active.targetCoord)
-      : pathEnd ?? this.getAffectedCenter(active);
+      ? this.axialToWorldInto(active.targetCoord, this.scratchCamTarget)
+      : pathEnd ?? this.getAffectedCenter(active, this.scratchCamCenter);
 
     // Area-only events (bombs, round events): frame the affected area from the default angle.
     if (!actor) {
-      const center = target ?? this.getAffectedCenter(active);
+      const center = target ?? this.getAffectedCenter(active, this.scratchCamCenter);
 
       if (!center) {
         return null;
       }
 
       center.y = 0;
-      return {
-        position: center.clone().add(new THREE.Vector3(0, compact ? 5.4 : 4.6, compact ? 5.2 : 4.6)),
-        look: center.clone().setY(0.2)
-      };
+      this.scratchCamPos.copy(center).add(this.scratchCamForward.set(0, compact ? 5.4 : 4.6, compact ? 5.2 : 4.6));
+      this.scratchCamLook.copy(center).setY(0.2);
+      return this.scratchCamPose;
     }
 
     actor.y = 0;
 
     // Over-the-shoulder: sit behind the acting figure and look past it toward the action.
     const forward = target
-      ? target.clone().setY(0).sub(actor)
-      : new THREE.Vector3(0, 0, 0).sub(actor);
+      ? this.scratchCamForward.copy(target).setY(0).sub(actor)
+      : this.scratchCamForward.set(0, 0, 0).sub(actor);
 
     if (forward.lengthSq() < 0.0001) {
       // No meaningful direction (dig, stealth): look from the front-facing default angle.
@@ -537,20 +615,23 @@ export class MagicArenaHostScene extends Phaser.Scene {
     const backDistance = compact ? 2.9 : 2.5;
     const cameraHeight = compact ? 2.0 : 1.75;
     const lateralOffset = 0.55;
-    const right = new THREE.Vector3(-forward.z, 0, forward.x);
-    const position = actor
-      .clone()
+    const right = this.scratchCamRight.set(-forward.z, 0, forward.x);
+    this.scratchCamPos
+      .copy(actor)
       .addScaledVector(forward, -backDistance)
       .addScaledVector(right, lateralOffset);
-    position.y = cameraHeight;
+    this.scratchCamPos.y = cameraHeight;
 
     // Aim past the figure's shoulder at the target, or at the figure itself when it acts in place.
-    const lookAt = target
-      ? actor.clone().lerp(target.clone().setY(0), 0.85)
-      : actor.clone().addScaledVector(forward, 1.2);
-    lookAt.y = shoulderHeight;
+    if (target) {
+      this.scratchCamCenter.copy(target).setY(0);
+      this.scratchCamLook.copy(actor).lerp(this.scratchCamCenter, 0.85);
+    } else {
+      this.scratchCamLook.copy(actor).addScaledVector(forward, 1.2);
+    }
+    this.scratchCamLook.y = shoulderHeight;
 
-    return { position, look: lookAt };
+    return this.scratchCamPose;
   }
 
   private getActorCoord(active: MagicArenaActiveActionState): MagicArenaCoord | null {
@@ -571,20 +652,21 @@ export class MagicArenaHostScene extends Phaser.Scene {
     return null;
   }
 
-  private getAffectedCenter(active: MagicArenaActiveActionState): THREE.Vector3 | null {
+  private getAffectedCenter(active: MagicArenaActiveActionState, out: THREE.Vector3): THREE.Vector3 | null {
     const coords = active.affectedCoords ?? [];
 
     if (coords.length === 0) {
       return null;
     }
 
-    const center = new THREE.Vector3();
+    out.set(0, 0, 0);
 
     for (const coord of coords) {
-      center.add(axialToWorld(coord));
+      this.axialToWorldInto(coord, this.scratchEffectDir);
+      out.add(this.scratchEffectDir);
     }
 
-    return center.multiplyScalar(1 / coords.length);
+    return out.multiplyScalar(1 / coords.length);
   }
 
   private updateCameraPose(width: number): void {
@@ -628,7 +710,8 @@ export class MagicArenaHostScene extends Phaser.Scene {
       return;
     }
 
-    const { width, height } = this.ensureRendererSize();
+    const width = this.lastWidth;
+    const height = this.lastHeight;
 
     if (width <= 0 || height <= 0) {
       return;
@@ -640,10 +723,10 @@ export class MagicArenaHostScene extends Phaser.Scene {
       this.updateActionEffects();
       this.updateMagePoses();
     }
-    if (this.ocean) animateOcean(this.ocean, performance.now() / 1000, this.reducedMotion.matches);
+    if (this.ocean) animateOcean(this.ocean, performance.now() / 1000, this.reducedMotion.matches || this.performanceMode);
     const active = this.latestState?.activeAction;
     const now = performance.now();
-    if (active && now - this.activeActionEffectStartAt < this.getActionTimingProfile(active).defaultDurationMs + 100
+    if (!this.performanceMode && active && now - this.activeActionEffectStartAt < this.getActionTimingProfile(active).defaultDurationMs + 100
       && now - this.lastShadowUpdateAt >= 1000 / 30) {
       renderer.shadowMap.needsUpdate = true;
       this.lastShadowUpdateAt = now;
@@ -772,19 +855,19 @@ export class MagicArenaHostScene extends Phaser.Scene {
   }
 
   private updateActionEffects(): void {
-    const group = this.boardGroup;
-
-    if (!group) {
+    if (this.trackedEffectObjects.length === 0) {
       return;
     }
 
     const now = performance.now();
 
-    group.traverse((object) => {
+    for (let index = this.trackedEffectObjects.length - 1; index >= 0; index -= 1) {
+      const object = this.trackedEffectObjects[index];
       const effect = object.userData.magicArenaEffect as MagicArenaEffect | undefined;
 
       if (!effect) {
-        return;
+        this.trackedEffectObjects.splice(index, 1);
+        continue;
       }
 
       const rawAgeMs = now - effect.createdAt;
@@ -794,16 +877,19 @@ export class MagicArenaHostScene extends Phaser.Scene {
           setObjectOpacity(object, 0);
         }
 
-        return;
+        continue;
       }
 
       const durationMs = effect.durationMs ?? actionEffectMs;
       const age = rawAgeMs / Math.max(1, durationMs);
       const progress = Math.min(1, age);
       const loopProgress = age % 1;
-      const persistent = ["pulse", "bob", "rune", "hopPath", "digHop"].includes(effect.mode);
+      const persistent = PERSISTENT_EFFECT_MODES.has(effect.mode);
       object.visible = persistent || age < 1;
-      if (!object.visible) return;
+      if (!object.visible) {
+        this.trackedEffectObjects.splice(index, 1);
+        continue;
+      }
 
       if (effect.mode === "pulse") {
         const scale = effect.baseScale + Math.sin(loopProgress * Math.PI) * 0.24;
@@ -866,7 +952,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
 
           object.position.copy(start).lerp(end, localT);
           object.position.y += this.reducedMotion.matches ? 0 : Math.sin(localT * Math.PI) * 0.065;
-          const direction = end.clone().sub(start);
+          const direction = this.scratchEffectDir.subVectors(end, start);
           if (direction.lengthSq() > 0.0001) {
             object.rotation.y = Math.atan2(direction.x, direction.z);
           }
@@ -880,7 +966,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
         object.scale.setScalar(effect.baseScale + Math.sin(loopProgress * Math.PI) * 0.18);
         setObjectOpacity(object, 0.62 + Math.sin(loopProgress * Math.PI) * 0.3);
       }
-    });
+    }
   }
 
   private getFigureRootWorld(
@@ -1013,7 +1099,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
       state.activeAction, state.pendingBombs, state.boardObjects, state.currentRoundEvent]);
     if (visualKey === this.boardVisualKey) return;
     this.boardVisualKey = visualKey;
-    if (this.threeRenderer) this.threeRenderer.shadowMap.needsUpdate = true;
+    if (this.threeRenderer && !this.performanceMode) this.threeRenderer.shadowMap.needsUpdate = true;
 
     // Articulated models retain their GPU buffers between actions. Only their
     // parent placement, labels and pose change when a new action is published.
@@ -1175,6 +1261,13 @@ export class MagicArenaHostScene extends Phaser.Scene {
     this.addFigureTransitionVisuals(group, figureTransitions, playersById, fieldHeights);
     this.currentEffectStartAt = 0;
     this.currentEffectDurationMs = actionEffectMs;
+
+    this.trackedEffectObjects = [];
+    group.traverse((object) => {
+      if (object.userData.magicArenaEffect) {
+        this.trackedEffectObjects.push(object);
+      }
+    });
   }
 
   private addSpecialFieldVisual(group: THREE.Group, type: string, coord: MagicArenaCoord, fieldHeight: number): void {
@@ -2387,6 +2480,42 @@ export class MagicArenaHostScene extends Phaser.Scene {
       return;
     }
 
+    const activeActionKey = this.getActiveActionKey(state.activeAction);
+    const overlayKey = JSON.stringify([
+      this.english,
+      this.debugOverlayVisible,
+      this.performanceMode,
+      state.roundIndex,
+      state.magicPhase,
+      state.currentSlot,
+      state.planningMode,
+      state.planningSlotIndex,
+      state.totalPlanningSlots,
+      state.activePlayerId,
+      activeActionKey,
+      state.activeAction?.label,
+      state.activeAction?.resultLabel,
+      state.currentRoundEvent?.eventId,
+      state.currentRoundEvent?.name,
+      state.currentRoundEvent?.description,
+      this.debugOverlayVisible
+        ? state.players.map((p) => [
+            p.playerId,
+            p.name,
+            p.color,
+            p.ready,
+            p.handCount,
+            p.figures.map((f) => f.status)
+          ])
+        : null,
+      this.debugOverlayVisible ? state.actionLog.slice(-10).map((entry) => [entry.id, entry.message]) : null
+    ]);
+
+    if (overlayKey === this.overlayVisualKey) {
+      return;
+    }
+
+    this.overlayVisualKey = overlayKey;
     overlay.replaceChildren();
 
     if (this.debugOverlayVisible) {
@@ -2402,7 +2531,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
   }
 
   private createInfoPanel(state: MagicArenaPublicState): HTMLDivElement {
-    const panel = createPanel();
+    const panel = createPanel(this.performanceMode);
     const title = document.createElement("strong");
     title.textContent = "Magic Arena";
     title.style.fontSize = "20px";
@@ -2433,7 +2562,18 @@ export class MagicArenaHostScene extends Phaser.Scene {
         borderRadius: "8px",
         background: player.ready ? "rgba(34,197,94,0.16)" : "rgba(15,23,42,0.5)"
       } satisfies Partial<CSSStyleDeclaration>);
-      row.innerHTML = `<span style="color:${player.color};font-weight:900;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${player.name}</span><span>${alive} ${this.english ? "active" : "aktiv"} / ${water} ${this.english ? "in water" : "Wasser"} / ${player.handCount} ${this.english ? "cards" : "Karten"}</span>`;
+      const nameEl = document.createElement("span");
+      Object.assign(nameEl.style, {
+        color: player.color,
+        fontWeight: "900",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap"
+      } satisfies Partial<CSSStyleDeclaration>);
+      nameEl.textContent = player.name;
+      const statsEl = document.createElement("span");
+      statsEl.textContent = `${alive} ${this.english ? "active" : "aktiv"} / ${water} ${this.english ? "in water" : "Wasser"} / ${player.handCount} ${this.english ? "cards" : "Karten"}`;
+      row.append(nameEl, statsEl);
       panel.appendChild(row);
     }
 
@@ -2496,13 +2636,13 @@ export class MagicArenaHostScene extends Phaser.Scene {
       background: visible ? "rgba(12, 22, 19, 0.9)" : "transparent",
       border: visible ? "1px solid rgba(186, 148, 83, 0.5)" : "1px solid transparent",
       boxShadow: visible ? "0 18px 40px rgba(0, 0, 0, 0.3)" : "none",
-      backdropFilter: visible ? "blur(10px)" : "none"
+      backdropFilter: visible && !this.performanceMode ? "blur(10px)" : "none"
     } satisfies Partial<CSSStyleDeclaration>);
     return panel;
   }
 
   private createLogPanel(state: MagicArenaPublicState): HTMLDivElement {
-    const panel = createPanel();
+    const panel = createPanel(this.performanceMode);
     const title = document.createElement("strong");
     title.textContent = this.english ? "Event log" : "Ereignisse";
     title.style.fontSize = "18px";
@@ -2527,6 +2667,14 @@ export class MagicArenaHostScene extends Phaser.Scene {
   private destroySurface(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+
+    if (this.perfModeHandler) {
+      window.removeEventListener("opl:performance-mode-change", this.perfModeHandler);
+      this.perfModeHandler = undefined;
+    }
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
 
     if (this.debugKeyHandler) {
       window.removeEventListener("keydown", this.debugKeyHandler);
@@ -2565,6 +2713,7 @@ export class MagicArenaHostScene extends Phaser.Scene {
       }
     });
     this.scene3d?.clear();
+    this.trackedEffectObjects = [];
     this.mageRigs = [];
     this.threeRenderer?.dispose();
     this.root?.remove();
@@ -2574,9 +2723,11 @@ export class MagicArenaHostScene extends Phaser.Scene {
     this.scene3d = undefined;
     this.camera = undefined;
     this.boardGroup = undefined;
+    this.keyLight = undefined;
     this.ocean = undefined;
     this.overviewPose = undefined;
     this.boardVisualKey = null;
+    this.overlayVisualKey = null;
     this.latestState = null;
     this.figureSnapshots.clear();
     this.activeActionKey = null;
@@ -2587,6 +2738,9 @@ export class MagicArenaHostScene extends Phaser.Scene {
     this.cameraMode = "moving";
     this.cameraLookTarget.set(0, 0, 0);
     this.lastCameraFrameAt = 0;
+    this.lastWidth = 0;
+    this.lastHeight = 0;
+    this.lastRenderAt = 0;
   }
 }
 
@@ -2594,7 +2748,7 @@ function sameCoord(left: MagicArenaCoord | undefined, right: MagicArenaCoord | u
   return Boolean(left && right && left.q === right.q && left.r === right.r);
 }
 
-function createPanel(): HTMLDivElement {
+function createPanel(performanceMode = false): HTMLDivElement {
   const panel = document.createElement("div");
   Object.assign(panel.style, {
     display: "grid",
@@ -2604,7 +2758,7 @@ function createPanel(): HTMLDivElement {
     border: "1px solid rgba(148, 163, 184, 0.18)",
     background: "rgba(2, 6, 23, 0.72)",
     boxShadow: "0 16px 32px rgba(2, 6, 23, 0.28)",
-    backdropFilter: "blur(10px)"
+    backdropFilter: performanceMode ? "none" : "blur(10px)"
   } satisfies Partial<CSSStyleDeclaration>);
   return panel;
 }

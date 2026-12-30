@@ -29,7 +29,7 @@ function hashSeed(seed: string): number {
   return hash >>> 0;
 }
 
-function createRng(seed: string): () => number {
+export function createRng(seed: string): () => number {
   let state = hashSeed(seed);
 
   return () => {

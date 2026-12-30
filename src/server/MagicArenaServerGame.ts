@@ -72,7 +72,8 @@ export const magicArenaServerGame: ServerGame<
     return localizeRuntime(handleMagicArenaInput(state, input, context), context);
   },
   tick(state, deltaMs, context) {
-    return localizeRuntime(tickMagicArena(state, deltaMs, context), context);
+    const nextState = tickMagicArena(state, deltaMs, context);
+    return nextState === state ? state : localizeRuntime(nextState, context);
   },
   isRoundFinished(state) {
     return isMagicArenaFinished(state);

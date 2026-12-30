@@ -139,35 +139,41 @@ export function animateMage(rig: MageRig, time: number, action: string | undefin
   rig.crystal.rotation.y = reducedMotion ? 0 : time * 0.7;
 }
 
-export function createOcean(): THREE.Group {
+export function createOcean(performanceMode = false): THREE.Group {
   const root = new THREE.Group();
-  const clock = { value: 0 };
   const waterMaterial = new THREE.MeshStandardMaterial({
     color: "#165873", roughness: 0.58, metalness: 0.18
   });
-  waterMaterial.onBeforeCompile = (shader) => {
-    shader.uniforms.arenaWaterTime = clock;
-    shader.vertexShader = `uniform float arenaWaterTime; varying vec2 arenaWaterCoord;\n${shader.vertexShader}`
-      .replace("#include <begin_vertex>", `#include <begin_vertex>
-        arenaWaterCoord = position.xy;
-        transformed.z += sin(position.x * 1.8 + arenaWaterTime * .7) * .018
-          + cos(position.y * 2.1 - arenaWaterTime * .5) * .012;`);
-    shader.fragmentShader = `uniform float arenaWaterTime; varying vec2 arenaWaterCoord;\n${shader.fragmentShader}`
-      .replace("#include <color_fragment>", `#include <color_fragment>
-        float swell = sin(arenaWaterCoord.x * 2.8 + sin(arenaWaterCoord.y * 2.2) + arenaWaterTime * .55);
-        float glint = pow(max(0., sin(arenaWaterCoord.y * 14. + swell * 2. + arenaWaterTime * .4)), 22.);
-        diffuseColor.rgb *= .88 + swell * .09;
-        diffuseColor.rgb += vec3(.10, .19, .20) * glint * .08;`);
-  };
-  const water = new THREE.Mesh(new THREE.PlaneGeometry(160, 160, 96, 96), waterMaterial);
+  if (!performanceMode) {
+    const clock = { value: 0 };
+    waterMaterial.onBeforeCompile = (shader) => {
+      shader.uniforms.arenaWaterTime = clock;
+      shader.vertexShader = `uniform float arenaWaterTime; varying vec2 arenaWaterCoord;\n${shader.vertexShader}`
+        .replace("#include <begin_vertex>", `#include <begin_vertex>
+          arenaWaterCoord = position.xy;
+          transformed.z += sin(position.x * 1.8 + arenaWaterTime * .7) * .018
+            + cos(position.y * 2.1 - arenaWaterTime * .5) * .012;`);
+      shader.fragmentShader = `uniform float arenaWaterTime; varying vec2 arenaWaterCoord;\n${shader.fragmentShader}`
+        .replace("#include <color_fragment>", `#include <color_fragment>
+          float swell = sin(arenaWaterCoord.x * 2.8 + sin(arenaWaterCoord.y * 2.2) + arenaWaterTime * .55);
+          float glint = pow(max(0., sin(arenaWaterCoord.y * 14. + swell * 2. + arenaWaterTime * .4)), 22.);
+          diffuseColor.rgb *= .88 + swell * .09;
+          diffuseColor.rgb += vec3(.10, .19, .20) * glint * .08;`);
+    };
+    root.userData.waterClock = clock;
+  }
+  const segments = performanceMode ? 8 : 96;
+  const water = new THREE.Mesh(new THREE.PlaneGeometry(160, 160, segments, segments), waterMaterial);
   water.rotation.x = -Math.PI / 2;
   water.position.y = -0.09;
   water.receiveShadow = true;
   root.add(water);
-  root.userData.waterClock = clock;
   return root;
 }
 
 export function animateOcean(root: THREE.Group, seconds: number, reducedMotion: boolean): void {
-  (root.userData.waterClock as { value: number }).value = reducedMotion ? 0 : seconds;
+  const clock = root.userData.waterClock as { value: number } | undefined;
+  if (clock) {
+    clock.value = reducedMotion ? 0 : seconds;
+  }
 }
